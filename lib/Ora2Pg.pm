@@ -3567,50 +3567,52 @@ sub read_schema_from_file
 				}
 			}
 		}
-		elsif ($content =~ s/CREATE\s+(UNIQUE|BITMAP)?\s*INDEX\s+([^\s]+)\s+ON\s+([^\s\(]+)\s*\((.*)\)//is)
+		elsif ($content =~ s/CREATE\s+(UNIQUE|BITMAP)?\s*INDEX\s+([^\s]+)\s+ON\s+([^\s\(]+)\s*\((.*)//is)
 		{
 			my $is_unique = $1;
 			my $idx_name = $2;
 			my $tb_name = $3;
-			my $idx_def = $4;
+			# Separate the column list from the index attributes that follow it
+			my ($idx_def, $idx_opt) = _split_parenthesis($4);
 			$idx_name =~ s/"//gs;
 			$tb_name =~ s/\s+/ /gs;
 			$idx_def =~ s/\s+/ /gs;
-			$idx_def =~ s/\s*nologging//is;
-			$idx_def =~ s/STORAGE\s*\([^\)]+\)\s*//is;
-			$idx_def =~ s/COMPRESS(\s+\d+)?\s*//is;
-			$idx_def =~ s/\)\s*WITH\s*\(.*//is;
-			$idx_def =~ s/\s+ASC\b//is;
+			$idx_def =~ s/\s+ASC\b//igs;
 			$idx_def =~ s/^\s+//s;
 			$idx_def =~ s/\s+$//is;
+			$idx_opt =~ s/\s+/ /gs;
+			$idx_opt =~ s/;\s*$//s;
 			# look include information
-			if ($idx_def =~ s/\s*\)\s*(INCLUDE|INCLUDING)\s*\(([^\)]+)//is)
+			if ($idx_opt =~ s/^\s*(INCLUDE|INCLUDING)\s*\(([^\)]+)\)//is)
 			{
 				my $include = $2;
 				$include =~ s/\s+//g;
 				push(@{$self->{tables}{$tb_name}{idx_type}{$idx_name}{type_include}}, split(/\s*,\s*/, $include));
 			}
 			# look for storage information
-			if ($idx_def =~ s/TABLESPACE\s*([^\s]+)\s*//is)
+			if ($idx_opt =~ s/TABLESPACE\s*([^\s]+)\s*//is)
 			{
 				$self->{tables}{$tb_name}{idx_tbsp}{$idx_name} = $1;
 				$self->{tables}{$tb_name}{idx_tbsp}{$idx_name} =~ s/"//gs;
 			}
-			if ($idx_def =~ s/ONLINE\s*//is) {
+			if ($idx_opt =~ s/\bONLINE\b\s*//is) {
 				$self->{tables}{$tb_name}{concurrently}{$idx_name} = 1;
 			}
-			if ($idx_def =~ s/INDEXTYPE\s+IS\s+.*SPATIAL_INDEX//is)
+			if ($idx_opt =~ s/INDEXTYPE\s+IS\s+.*SPATIAL_INDEX//is)
 			{
 				$self->{tables}{$tb_name}{spatial}{$idx_name} = 1;
 				$self->{tables}{$tb_name}{idx_type}{$idx_name}{type} = 'SPATIAL INDEX';
 				$self->{tables}{$tb_name}{idx_type}{$idx_name}{type_name} = 'SPATIAL_INDEX';
 			}
-			if ($idx_def =~ s/layer_gtype=([^\s,]+)//is) {
+			if ($idx_opt =~ s/layer_gtype=([^\s,'\)]+)//is) {
 				$self->{tables}{$tb_name}{idx_type}{$idx_name}{type_constraint} = uc($1);
 			}
-			if ($idx_def =~ s/sdo_indx_dims=(\d)//is) {
+			if ($idx_opt =~ s/sdo_indx_dims=(\d)//is) {
 				$self->{tables}{$tb_name}{idx_type}{$idx_name}{type_dims} = $1;
 			}
+			# Other attributes (PCTFREE, STORAGE, COMPUTE STATISTICS, NOLOGGING,
+			# COMPRESS, WITH (...), ...) have no PostgreSQL equivalent and are
+			# not exported.
 			if ($is_unique eq 'BITMAP')
 			{
 				$is_unique = '';
@@ -3678,26 +3680,21 @@ sub read_schema_from_file
 					$tid++;
 					$self->{tables}{$tb_name}{internal_id} = $tid;
 				}
-				push(@{$self->{tables}{$tb_name}{alter_table}}, "ADD CONSTRAINT \L$constname\E FOREIGN KEY $2");
-				if ($other_def =~ /(ON\s+DELETE\s+(?:NO ACTION|RESTRICT|CASCADE|SET NULL))/is) {
-					$self->{tables}{$tb_name}{alter_table}[-1] .= " $1";
-				}
-				if ($other_def =~ /(ON\s+UPDATE\s+(?:NO ACTION|RESTRICT|CASCADE|SET NULL))/is) {
-					$self->{tables}{$tb_name}{alter_table}[-1] .= " $1";
-				}
-				my $validate = '';
-				$validate = ' NOT VALID' if ( $other_def =~ /NOVALIDATE/is);
-				$self->{tables}{$tb_name}{alter_table}[-1] .= $validate;
+				# Register the foreign key like the ones declared in the
+				# CREATE TABLE statement, they are exported after all tables
+				# and with their DEFERRABLE / INITIALLY DEFERRED attributes.
+				$self->_parse_constraint($tb_name, '', "$constname FOREIGN KEY $2 \U$other_def\E");
 			}
 			# We can just have one primary key constraint
 			if ($tb_def =~ s/CONSTRAINT\s+([^\s]+)\s+PRIMARY KEY//is) {
 				my $constname = lc($1);
-				$tb_def =~ s/^[^\(]+//;
-				$tb_def =~ s/\);$//s;
+				$tb_def = _primary_key_from_file($tb_def);
 				if ( $tb_def =~ s/USING\s+INDEX\s+TABLESPACE\s+([^\s]+).*//s) {
+					my $tbspace = $1;
+					$tbspace =~ s/"//g;
 					$tb_def =~ s/\s+$//;
 					if ($self->{use_tablespace}) {
-						my $tbspace_move = "ALTER INDEX $constname SET TABLESPACE $1";
+						my $tbspace_move = "ALTER INDEX $constname SET TABLESPACE $tbspace";
 						push(@{$self->{tables}{$tb_name}{alter_index}}, $tbspace_move);
 					}
 					push(@{$self->{tables}{$tb_name}{alter_table}}, "ADD CONSTRAINT $constname PRIMARY KEY " . lc($tb_def));
@@ -3758,26 +3755,21 @@ sub read_schema_from_file
 					$tid++;
 					$self->{tables}{$tb_name}{internal_id} = $tid;
 				}
-				push(@{$self->{tables}{$tb_name}{alter_table}}, "ADD CONSTRAINT \L$constname\E FOREIGN KEY $2");
-				if ($other_def =~ /(ON\s+DELETE\s+(?:NO ACTION|RESTRICT|CASCADE|SET NULL))/is) {
-					$self->{tables}{$tb_name}{alter_table}[-1] .= " $1";
-				}
-				if ($other_def =~ /(ON\s+UPDATE\s+(?:NO ACTION|RESTRICT|CASCADE|SET NULL))/is) {
-					$self->{tables}{$tb_name}{alter_table}[-1] .= " $1";
-				}
-				my $validate = '';
-				$validate = ' NOT VALID' if ( $other_def =~ /NOVALIDATE/is);
-				$self->{tables}{$tb_name}{alter_table}[-1] .= $validate;
+				# Register the foreign key like the ones declared in the
+				# CREATE TABLE statement, they are exported after all tables
+				# and with their DEFERRABLE / INITIALLY DEFERRED attributes.
+				$self->_parse_constraint($tb_name, '', "$constname FOREIGN KEY $2 \U$other_def\E");
 			}
 			# We can just have one primary key constraint
 			if ($tb_def =~ s/CONSTRAINT\s+([^\s]+)\s+PRIMARY KEY//is) {
 				my $constname = lc($1);
-				$tb_def =~ s/^[^\(]+//;
-				$tb_def =~ s/\);$//s;
+				$tb_def = _primary_key_from_file($tb_def);
 				if ( $tb_def =~ s/USING\s+INDEX\s+TABLESPACE\s+([^\s]+).*//s) {
+					my $tbspace = $1;
+					$tbspace =~ s/"//g;
 					$tb_def =~ s/\s+$//;
 					if ($self->{use_tablespace}) {
-						my $tbspace_move = "ALTER INDEX $constname SET TABLESPACE $1";
+						my $tbspace_move = "ALTER INDEX $constname SET TABLESPACE $tbspace";
 						push(@{$self->{tables}{$tb_name}{alter_index}}, $tbspace_move);
 					}
 					push(@{$self->{tables}{$tb_name}{alter_table}}, "ADD CONSTRAINT $constname PRIMARY KEY " . lc($tb_def));
@@ -3803,6 +3795,55 @@ sub read_schema_from_file
 
 	# Extract comments
 	$self->read_comment_from_file();
+}
+
+# Split a string that starts just after an opening parenthesis into the
+# text before the matching closing parenthesis and the text after it.
+# Parenthesis inside string literals or quoted identifiers are ignored.
+sub _split_parenthesis
+{
+	my $str = shift;
+
+	my $level = 0;
+	my $quote = '';
+	for (my $i = 0; $i < length($str); $i++)
+	{
+		my $c = substr($str, $i, 1);
+		if ($quote) {
+			$quote = '' if ($c eq $quote);
+		} elsif ($c eq "'" || $c eq '"') {
+			$quote = $c;
+		} elsif ($c eq '(') {
+			$level++;
+		} elsif ($c eq ')') {
+			return (substr($str, 0, $i), substr($str, $i+1)) if ($level == 0);
+			$level--;
+		}
+	}
+
+	return ($str, '');
+}
+
+# Return the column list of a primary key read from an ALTER TABLE ... ADD
+# [(] CONSTRAINT name PRIMARY KEY ... statement, the part following PRIMARY KEY
+# is given. An USING INDEX [TABLESPACE] clause is kept, Oracle physical
+# attributes, constraint states and the closing parenthesis of ADD ( ... )
+# are removed.
+sub _primary_key_from_file
+{
+	my $def = shift;
+
+	$def =~ s/^[^\(]+//;
+	return '' if ($def !~ s/^(\([^\)]+\))\s*//s);
+	my $cols = $1;
+	my $using = '';
+	if ($def =~ /\bUSING\s+INDEX\b.*?\bTABLESPACE\s+([^\s\);]+)/is) {
+		$using = " USING INDEX TABLESPACE $1";
+	} elsif ($def =~ /\bUSING\s+INDEX\s+([^\s\(\);]+)/is && $1 !~ /^(PCTFREE|INITRANS|MAXTRANS|STORAGE|COMPUTE|LOGGING|NOLOGGING|ENABLE|DISABLE|VALIDATE|NOVALIDATE|LOCAL|GLOBAL|REVERSE|COMPRESS|NOCOMPRESS|PARALLEL|NOPARALLEL|VISIBLE|INVISIBLE)$/i) {
+		$using = " USING INDEX $1";
+	}
+
+	return $cols . $using;
 }
 
 sub read_comment_from_file
@@ -4271,6 +4312,129 @@ sub read_dblink_from_file
 	}
 
 
+}
+
+
+sub read_job_from_file
+{
+	my $self = shift;
+
+	# Load file in a single string
+	my $content = $self->_get_ddl_from_file();
+
+	# Clear content from comment for better parsing, keep text constants
+	$self->_remove_comments(\$content, 1);
+	$content =~  s/\%ORA2PG_COMMENT\d+\%//gs;
+
+	my $num = 0;
+	while ($content =~ /\b(DBMS_JOB\s*\.\s*SUBMIT|DBMS_SCHEDULER\s*\.\s*CREATE_JOB)\s*\(/is)
+	{
+		my $call = uc($1);
+		$call =~ s/\s+//g;
+		# Extract the argument list up to the matching closing parenthesis,
+		# parenthesis and commas inside a string literal are ignored.
+		my ($args, $rest) = _get_call_arguments($');
+		last if (!defined $args);
+		$content = $rest;
+		$num++;
+
+		# Positional and named arguments
+		my @pos = ();
+		my %named = ();
+		foreach my $a (@$args)
+		{
+			if ($a =~ /^([a-z_0-9]+)\s*=>\s*(.*)$/is) {
+				$named{lc($1)} = $2;
+			} else {
+				push(@pos, $a);
+			}
+		}
+
+		my ($name, $what, $interval, $exectime, $ends);
+		if ($call eq 'DBMS_JOB.SUBMIT')
+		{
+			# DBMS_JOB.SUBMIT(job, what, next_date, interval, no_parse, instance, force)
+			$name     = $num;
+			$what     = $named{what} // $pos[1];
+			$exectime = $named{next_date} // $pos[2];
+			$interval = $named{interval} // $pos[3];
+		}
+		else
+		{
+			# DBMS_SCHEDULER.CREATE_JOB(job_name, job_type, job_action,
+			#    number_of_arguments, start_date, repeat_interval, end_date, ...)
+			$name     = $named{job_name} // $pos[0];
+			$what     = $named{job_action} // $pos[2];
+			$exectime = $named{start_date} // $pos[4];
+			$interval = $named{repeat_interval} // $pos[5];
+			$ends     = $named{end_date} // $pos[6];
+		}
+		foreach my $v ($name, $what, $interval) {
+			next if (!defined $v);
+			$v =~ s/^'(.*)'$/$1/s;
+			$v =~ s/''/'/gs;
+		}
+		next if (!defined $name || $name eq '');
+		$name =~ s/"//g;
+		$self->{job}{$name}{what} = $what // '';
+		$self->{job}{$name}{interval} = $interval // '';
+		$self->{job}{$name}{exectime} = $exectime if (defined $exectime && $exectime ne '');
+		$self->{job}{$name}{ends} = $ends if (defined $ends && $ends ne '');
+		$self->{job}{$name}{code} = "$call(" . join(', ', @$args) . ");";
+	}
+}
+
+# Split the arguments of a function call, $str starts just after the opening
+# parenthesis. Returns an array ref of trimmed arguments and the string that
+# follows the closing parenthesis, or undef if the call is not terminated.
+sub _get_call_arguments
+{
+	my $str = shift;
+
+	my @args = ();
+	my $cur = '';
+	my $level = 0;
+	my $inquote = 0;
+	my @chars = split(//, $str);
+	for (my $i = 0; $i <= $#chars; $i++)
+	{
+		my $c = $chars[$i];
+		if ($inquote)
+		{
+			$cur .= $c;
+			if ($c eq "'")
+			{
+				# A doubled quote is an escaped quote
+				if ($i < $#chars && $chars[$i+1] eq "'") {
+					$cur .= $chars[++$i];
+				} else {
+					$inquote = 0;
+				}
+			}
+			next;
+		}
+		if ($c eq "'") {
+			$inquote = 1;
+		} elsif ($c eq '(') {
+			$level++;
+		} elsif ($c eq ')') {
+			if ($level == 0)
+			{
+				$cur =~ s/^\s+|\s+$//gs;
+				push(@args, $cur) if ($cur ne '' || $#args >= 0);
+				return (\@args, join('', @chars[$i+1 .. $#chars]));
+			}
+			$level--;
+		} elsif ($c eq ',' && $level == 0) {
+			$cur =~ s/^\s+|\s+$//gs;
+			push(@args, $cur);
+			$cur = '';
+			next;
+		}
+		$cur .= $c;
+	}
+
+	return;
 }
 
 
@@ -9396,12 +9560,6 @@ sub export_table
 		       				.  " " .$self->quote_object_name($tbname)
 						. " OWNER TO " .  $self->quote_object_name($owner) . ";\n";
 		}
-		if (exists $self->{tables}{$table}{alter_index} && $self->{tables}{$table}{alter_index})
-		{
-			foreach (@{$self->{tables}{$table}{alter_index}}) {
-				$sql_output .= "$_;\n";
-			}
-		}
 		my $export_indexes = 1;
 
 		if ((!$self->{tables}{$table}{table_info}{partitioned} || $self->{pg_version} >= 11
@@ -9436,6 +9594,14 @@ sub export_table
 			$obj_type =~ s/UNLOGGED //;
 			foreach (@{$self->{tables}{$table}{alter_table}}) {
 				$sql_output .= "\nALTER $obj_type $tbname $_;\n";
+			}
+		}
+		# Indexes created by the constraints above must exist before
+		# their tablespace can be changed.
+		if (exists $self->{tables}{$table}{alter_index} && $self->{tables}{$table}{alter_index})
+		{
+			foreach (@{$self->{tables}{$table}{alter_index}}) {
+				$sql_output .= "$_;\n";
 			}
 		}
 		$ib++;
@@ -12215,8 +12381,18 @@ sub _get_primary_keys
 
 	my $out = '';
 
-	# Set the unique (and primary) key definition 
+	# Column list of the primary key to exclude unique constraints that are
+	# defined on the same columns.
+	my $pkcols = '';
 	foreach my $consname (keys %$unique_key)
+	{
+		next if ($unique_key->{$consname}{type} ne 'P');
+		$pkcols = lc(join(',', @{$unique_key->{$consname}{columns}}));
+	}
+
+	# Set the unique (and primary) key definition, primary key first then
+	# in constraint name order to always produce the same output.
+	foreach my $consname (sort { ($unique_key->{$b}{type} eq 'P') <=> ($unique_key->{$a}{type} eq 'P') || $a cmp $b } keys %$unique_key)
 	{
 		next if ($self->{pkey_in_create} && ($unique_key->{$consname}{type} ne 'P'));
 		my $constype =   $unique_key->{$consname}{type};
@@ -12273,8 +12449,18 @@ sub _create_unique_keys
 
 	my $partitions_list = $self->{partitions_list};
 
-	# Set the unique (and primary) key definition 
+	# Column list of the primary key to exclude unique constraints that are
+	# defined on the same columns.
+	my $pkcols = '';
 	foreach my $consname (keys %$unique_key)
+	{
+		next if ($unique_key->{$consname}{type} ne 'P');
+		$pkcols = lc(join(',', @{$unique_key->{$consname}{columns}}));
+	}
+
+	# Set the unique (and primary) key definition, primary key first then
+	# in constraint name order to always produce the same output.
+	foreach my $consname (sort { ($unique_key->{$b}{type} eq 'P') <=> ($unique_key->{$a}{type} eq 'P') || $a cmp $b } keys %$unique_key)
 	{
 		next if ($self->{pkey_in_create} && ($unique_key->{$consname}{type} eq 'P'));
 		my $constype =   $unique_key->{$consname}{type};
@@ -12285,7 +12471,7 @@ sub _create_unique_keys
 		my @conscols = @{$unique_key->{$consname}{columns}};
 
 		# Exclude unique index used in PK when column list is the same
-		next if (($constype eq 'U') && exists $pkcollist{$table} && ($pkcollist{$table} eq join(",", @conscols)));
+		next if (($constype eq 'U') && $pkcols && ($pkcols eq lc(join(',', @conscols))));
 
 		my %constypenames = ('U' => 'UNIQUE', 'P' => 'PRIMARY KEY');
 		my $constypename = $constypenames{$constype};
